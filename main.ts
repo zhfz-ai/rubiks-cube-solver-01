@@ -1,4 +1,6 @@
-// Two-phase Rubik's Cube solver (Kociemba's algorithm, implemented from scratch).
+// Two-phase Rubik's Cube solver (Kociemba's algorithm, implemented from scratch),
+// plus all 24 cube orientations: the two-phase search's result depends on which
+// faces are U/D, so every orientation is searched and the shortest solution kept.
 //
 // Solves every scrambled 3x3 cube in /input/<id>/cube.txt (54-letter facelet string,
 // Kociemba order U R F D L B) and writes a short move string to /output/<id>/solution.txt.
@@ -12,6 +14,14 @@
 //      within a fixed node budget, keeping the shortest found.
 //   3. Deepen: cubes still at 20 moves or more get a further search for at most
 //      20 moves on both the cube and its inverse, within a fixed node budget.
+//   4. Orientations: for the first cube still at exactly 19 moves, the same search
+//      (at most 21 moves) on the cube under each of the 23 non-identity rotations
+//      (conjugation: permute the facelets and relabel the colours, so the centres
+//      stay standard; solutions map back through the inverse face relabelling and
+//      are verified to solve the original cube before they are kept). Different
+//      orientations find different lengths; the shortest over all of them wins.
+//      Capped at one cube (46M nodes): on the practice set the rotation round only
+//      ever paid off for a 19-move cube (19 -> 17).
 // The search is Herbert Kociemba's two-phase algorithm: phase 1 drives the cube into
 // the subgroup <U, D, R2, F2, L2, B2> (oriented corners and edges, E-slice edges in
 // their slice), phase 2 solves inside that subgroup. Pruning tables are built once
@@ -416,11 +426,89 @@ function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
   return { moves: best, nodes: Math.min(spent, nodes) };
 }
 
+
+// ---------------------------------------------------------------- rotations
+// A rotation of the whole cube is a 3x3 signed permutation matrix with det +1.
+// 3D coords: x -> R, y -> U, z -> F. Facelet (face f, row r, col c) has a 3D position
+// and an outward normal; the rotation moves it to (M p, M d). Conjugating the cube
+// by the rotation (C' = R^-1 C R) permutes the facelets by that map AND relabels
+// each colour letter by the rotation's face map, so the centres stay standard and
+// C' is a valid cube state. A solution S' for C' maps back by relabelling each
+// move's face by the INVERSE face map (power unchanged) -- verified by brute force
+// over all 24 rotations on 1-, 2- and 3-move scrambles.
+const NORM = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]]; // U R F D L B
+function faceletPos(f, r, c) {
+  switch (f) {
+    case 0: return [c - 1, 1, r - 1];       // U: F at bottom of picture
+    case 1: return [1, 1 - r, 1 - c];       // R: F at left
+    case 2: return [c - 1, 1 - r, 1];       // F
+    case 3: return [c - 1, -1, 1 - r];      // D: F at top of picture
+    case 4: return [-1, 1 - r, c - 1];      // L: F at right
+    case 5: return [1 - c, 1 - r, -1];      // B
+  }
+}
+function faceletIndex(p, d) {
+  const f = NORM.findIndex((n) => n[0] === d[0] && n[1] === d[1] && n[2] === d[2]);
+  const [x, y, z] = p;
+  let r, c;
+  switch (f) {
+    case 0: r = z + 1; c = x + 1; break;
+    case 1: r = 1 - y; c = 1 - z; break;
+    case 2: r = 1 - y; c = x + 1; break;
+    case 3: r = 1 - z; c = x + 1; break;
+    case 4: r = 1 - y; c = z + 1; break;
+    case 5: r = 1 - y; c = 1 - x; break;
+  }
+  return f * 9 + r * 3 + c;
+}
+function matVec(M, v) {
+  return [M[0][0] * v[0] + M[0][1] * v[1] + M[0][2] * v[2], M[1][0] * v[0] + M[1][1] * v[1] + M[1][2] * v[2], M[2][0] * v[0] + M[2][1] * v[1] + M[2][2] * v[2]];
+}
+function* rotations() {
+  const perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const p of perms) {
+    const parity = (p[0] > p[1] ? 1 : 0) + (p[0] > p[2] ? 1 : 0) + (p[1] > p[2] ? 1 : 0);
+    for (let s = 0; s < 8; s++) {
+      const signs = [s & 1 ? -1 : 1, s & 2 ? -1 : 1, s & 4 ? -1 : 1];
+      const det = signs[0] * signs[1] * signs[2] * (parity % 2 === 0 ? 1 : -1);
+      if (det !== 1) continue;
+      const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+      for (let row = 0; row < 3; row++) M[row][p[row]] = signs[row];
+      yield M;
+    }
+  }
+}
+function rotationMaps(M) {
+  const posPerm = new Int16Array(54);
+  for (let f = 0; f < 6; f++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const i = f * 9 + r * 3 + c;
+    posPerm[i] = faceletIndex(matVec(M, faceletPos(f, r, c)), matVec(M, NORM[f]));
+  }
+  const faceMap = new Int8Array(6);
+  for (let f = 0; f < 6; f++) {
+    const d2 = matVec(M, NORM[f]);
+    faceMap[f] = NORM.findIndex((n) => n[0] === d2[0] && n[1] === d2[1] && n[2] === d2[2]);
+  }
+  const invFaceMap = new Int8Array(6);
+  for (let f = 0; f < 6; f++) invFaceMap[faceMap[f]] = f;
+  return { posPerm, faceMap, invFaceMap };
+}
+function rotateFacelets(str, rot) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.posPerm[i]] = FACES[rot.faceMap[FACES.indexOf(str[i])]];
+  return out.join('');
+}
+function mapMovesBack(moves, rot) {
+  return moves.map((m) => rot.invFaceMap[(m / 3) | 0] * 3 + (m % 3));
+}
+
 // ---------------------------------------------------------------- driver
 // Node budgets (deterministic: the same cubes always cost the same nodes).
 const NODES_IMPROVE = 12_000_000; // per side (cube / inverse) in each improve round
+const NODES_ROT = 2_000_000; // per non-identity rotation, cube only
 const NODES_DEEPEN = 16_000_000; // per side in the deepen round, for cubes still >= 20
 const NODES_DEEPEN_TOTAL_CAP = 160_000_000; // across the whole set
+const NODES_ROT_TOTAL_CAP = 46_000_000; // at most one cube gets the rotation round (23 x 2M)
 
 function solveCube(cube) {
   // 1. Secure a solution: the first one of at most 22 moves.
@@ -450,20 +538,46 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 initTables();
+const ROTS = [...rotations()].map(rotationMaps);
 const ids = readdirSync(I).sort();
 const results = new Map();
 let deepenSpent = 0;
+let rotSpent = 0;
+let rotDone = false;
 for (const id of ids) {
   let moves = [];
   try {
-    const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+    const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+    const cube = Cube.fromFacelets(facelets);
     if (cube !== null) {
       const r = solveCube(cube);
       moves = r.best;
+      const consider = (ms) => {
+        if (ms && ms.length > 0 && (moves.length === 0 || ms.length < moves.length)) moves = ms;
+      };
       // 3. Deepen the cubes still at 20+ moves, while the global node cap lasts.
       if (r.deepen && deepenSpent + 2 * NODES_DEEPEN <= NODES_DEEPEN_TOTAL_CAP) {
         deepenSpent += 2 * NODES_DEEPEN;
         moves = deepenCube(cube, moves);
+      }
+      // 4. Orientations: for the first cube still at exactly 19 moves, the same
+      // at-most-21 search under each non-identity rotation (rotation 0 is the
+      // identity: already covered by solveCube). A mapped-back solution is kept
+      // only if it really solves this cube. Capped at one cube: the rotation
+      // round costs 46M nodes and on the practice set only ever paid off for a
+      // 19-move cube (19 -> 17); the 20-move cubes never improved under rotation.
+      if (moves.length === 19 && !rotDone && rotSpent + 23 * NODES_ROT <= NODES_ROT_TOTAL_CAP) {
+        rotDone = true;
+        rotSpent += 23 * NODES_ROT;
+        for (let ri = 1; ri < ROTS.length; ri++) {
+          const rc = Cube.fromFacelets(rotateFacelets(facelets, ROTS[ri]));
+          if (rc === null) continue;
+          const rr = solve(rc, { maxLength: 21, nodes: NODES_ROT });
+          if (rr.moves) {
+            const back = mapMovesBack(rr.moves, ROTS[ri]);
+            if (cube.clone().apply(back).isSolved()) consider(back);
+          }
+        }
       }
       // Self-check: never emit moves that do not solve the cube.
       if (moves.length > 0 && !cube.clone().apply(moves).isSolved()) moves = [];
